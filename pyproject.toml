@@ -36,6 +36,15 @@ dependencies = [
     "fastapi"
 ]
 
+[project.optional-dependencies]
+tamil = [
+    "edge-tts>=6.1.0",
+]
+dev = [
+    "pytest",
+    "httpx",
+]
+
 
 [project.urls]
 "Homepage" = "https://github.com/microsoft/VibeVoice"
