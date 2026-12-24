@@ -10,24 +10,83 @@ from queue import Empty, Queue
 from typing import Any, Callable, Dict, Iterator, Optional, Tuple, cast
 
 import numpy as np
-import torch
-from fastapi import FastAPI, WebSocket
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Response, WebSocket
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from vibevoice.modular.modeling_vibevoice_streaming_inference import (
-    VibeVoiceStreamingForConditionalGenerationInference,
-)
-from vibevoice.processor.vibevoice_streaming_processor import (
-    VibeVoiceStreamingProcessor,
-)
-from vibevoice.modular.streamer import AudioStreamer
+try:
+    import torch
+except ImportError:  # pragma: no cover - lightweight Tamil-only deployments without torch
+    torch = None  # type: ignore
+
+try:
+    from vibevoice.modular.modeling_vibevoice_streaming_inference import (
+        VibeVoiceStreamingForConditionalGenerationInference,
+    )
+    from vibevoice.processor.vibevoice_streaming_processor import (
+        VibeVoiceStreamingProcessor,
+    )
+    from vibevoice.modular.streamer import AudioStreamer
+except ImportError:  # pragma: no cover - lightweight Tamil-only deployments without vibevoice
+    VibeVoiceStreamingForConditionalGenerationInference = Any  # type: ignore
+    VibeVoiceStreamingProcessor = Any  # type: ignore
+    AudioStreamer = Any  # type: ignore
+
+try:
+    from .tts_adapters import (
+        BaseTTSAdapter,
+        DEFAULT_REQUEST_TIMEOUT_SEC,
+        EdgeTTSAdapter,
+        LocalTamilTTSAdapter,
+        SAMPLE_RATE,
+        TTSAdapterError,
+        TTSAdapterRegistry,
+        TTSAdapterTimeoutError,
+        TTSAudioSegment,
+        TTSRequest,
+        VibeVoiceAdapter,
+        VoiceMetadata,
+        VoiceNotFoundError,
+        VoicePresetDefaults,
+        build_registry_from_env,
+        float32_to_pcm16,
+    )
+    from .dialogue_sequencer import (
+        DialogueSequencer,
+        DialogueSynthesisRequest,
+        DialogueTurn,
+        SequencedDialogueResult,
+    )
+except ImportError:  # pragma: no cover - direct script execution fallback
+    from tts_adapters import (
+        BaseTTSAdapter,
+        DEFAULT_REQUEST_TIMEOUT_SEC,
+        EdgeTTSAdapter,
+        LocalTamilTTSAdapter,
+        SAMPLE_RATE,
+        TTSAdapterError,
+        TTSAdapterRegistry,
+        TTSAdapterTimeoutError,
+        TTSAudioSegment,
+        TTSRequest,
+        VibeVoiceAdapter,
+        VoiceMetadata,
+        VoiceNotFoundError,
+        VoicePresetDefaults,
+        build_registry_from_env,
+        float32_to_pcm16,
+    )
+    from dialogue_sequencer import (
+        DialogueSequencer,
+        DialogueSynthesisRequest,
+        DialogueTurn,
+        SequencedDialogueResult,
+    )
 
 import copy
 
 BASE = Path(__file__).parent
-SAMPLE_RATE = 24_000
 
 
 def get_timestamp():
@@ -337,27 +396,77 @@ app = FastAPI()
 @app.on_event("startup")
 async def _startup() -> None:
     model_path = os.environ.get("MODEL_PATH")
-    if not model_path:
-        raise RuntimeError("MODEL_PATH not set in environment")
-
     device = os.environ.get("MODEL_DEVICE", "cuda")
-    
-    service = StreamingTTSService(
-        model_path=model_path,
-        device=device
+    timeout_sec = float(
+        os.environ.get("TTS_REQUEST_TIMEOUT_SEC", str(DEFAULT_REQUEST_TIMEOUT_SEC))
     )
-    service.load()
 
+    def _create_vibevoice_service(path: str, dev: str) -> StreamingTTSService:
+        if torch is None:
+            raise RuntimeError(
+                "PyTorch is required to run the 'vibevoice' adapter. "
+                "Set TTS_ADAPTERS=edge_tts or TTS_ADAPTERS=mms_tamil for lightweight Tamil-only mode."
+            )
+        return StreamingTTSService(model_path=path, device=dev)
+
+    registry, service = build_registry_from_env(
+        service_factory=_create_vibevoice_service,
+    )
+    lock = asyncio.Lock()
+
+    app.state.tts_registry = registry
     app.state.tts_service = service
     app.state.model_path = model_path
     app.state.device = device
-    app.state.websocket_lock = asyncio.Lock()
-    print("[startup] Model ready.")
+    app.state.websocket_lock = lock
+    app.state.request_timeout_sec = timeout_sec
+    app.state.dialogue_sequencer = DialogueSequencer(
+        registry,
+        sample_rate=SAMPLE_RATE,
+        exclusive_lock=lock,
+        request_timeout_sec=timeout_sec,
+    )
+    print(
+        f"[startup] TTS adapters ready: {[a['id'] for a in registry.list_adapters()]} "
+        f"({len(registry.list_voice_ids())} voices)"
+    )
 
 
 def streaming_tts(text: str, **kwargs) -> Iterator[np.ndarray]:
-    service: StreamingTTSService = app.state.tts_service
+    service: Optional[StreamingTTSService] = getattr(app.state, "tts_service", None)
+    if service is None:
+        raise RuntimeError("VibeVoice StreamingTTSService is not enabled in this deployment")
     yield from service.stream(text, **kwargs)
+
+
+def _get_registry() -> TTSAdapterRegistry:
+    registry: Optional[TTSAdapterRegistry] = getattr(app.state, "tts_registry", None)
+    if registry is not None:
+        return registry
+    service: Optional[StreamingTTSService] = getattr(app.state, "tts_service", None)
+    if service is not None:
+        registry = TTSAdapterRegistry([VibeVoiceAdapter(service)])
+        app.state.tts_registry = registry
+        return registry
+    raise RuntimeError("TTS adapter registry is not initialized")
+
+
+def _get_sequencer() -> DialogueSequencer:
+    sequencer: Optional[DialogueSequencer] = getattr(app.state, "dialogue_sequencer", None)
+    if sequencer is not None:
+        return sequencer
+    registry = _get_registry()
+    lock = getattr(app.state, "websocket_lock", None)
+    timeout_sec = getattr(app.state, "request_timeout_sec", DEFAULT_REQUEST_TIMEOUT_SEC)
+    sequencer = DialogueSequencer(
+        registry,
+        sample_rate=SAMPLE_RATE,
+        exclusive_lock=lock,
+        request_timeout_sec=timeout_sec,
+    )
+    app.state.dialogue_sequencer = sequencer
+    return sequencer
+
 
 @app.websocket("/stream")
 async def websocket_stream(ws: WebSocket) -> None:
@@ -367,6 +476,8 @@ async def websocket_stream(ws: WebSocket) -> None:
     cfg_param = ws.query_params.get("cfg")
     steps_param = ws.query_params.get("steps")
     voice_param = ws.query_params.get("voice")
+    pitch_param = ws.query_params.get("pitch")
+    rate_param = ws.query_params.get("rate")
 
     try:
         cfg_scale = float(cfg_param) if cfg_param is not None else 1.5
@@ -380,9 +491,20 @@ async def websocket_stream(ws: WebSocket) -> None:
             inference_steps = None
     except ValueError:
         inference_steps = None
+    try:
+        pitch = float(pitch_param) if pitch_param is not None else None
+    except ValueError:
+        pitch = None
+    try:
+        rate = float(rate_param) if rate_param is not None else None
+        if rate is not None and rate <= 0:
+            rate = None
+    except ValueError:
+        rate = None
 
-    service: StreamingTTSService = app.state.tts_service
+    registry = _get_registry()
     lock: asyncio.Lock = app.state.websocket_lock
+    timeout_sec: float = getattr(app.state, "request_timeout_sec", DEFAULT_REQUEST_TIMEOUT_SEC)
 
     if lock.locked():
         busy_message = {
@@ -406,8 +528,10 @@ async def websocket_stream(ws: WebSocket) -> None:
 
         log_queue: "Queue[Dict[str, Any]]" = Queue()
 
-        def enqueue_log(event: str, **data: Any) -> None:
-            log_queue.put({"event": event, "data": data})
+        def enqueue_log(event: str, data: Optional[Dict[str, Any]] = None, **kwargs: Any) -> None:
+            payload = dict(data or {})
+            payload.update(kwargs)
+            log_queue.put({"event": event, "data": payload})
 
         async def flush_logs() -> None:
             while True:
@@ -435,47 +559,61 @@ async def websocket_stream(ws: WebSocket) -> None:
         )
 
         stop_signal = threading.Event()
-
-        iterator = streaming_tts(
-            text,
+        request = TTSRequest(
+            text=text,
+            voice_id=voice_param or None,
+            pitch=pitch,
+            rate=rate,
             cfg_scale=cfg_scale,
             inference_steps=inference_steps,
-            voice_key=voice_param,
-            log_callback=enqueue_log,
-            stop_event=stop_signal,
+            timeout_sec=timeout_sec,
         )
-        sentinel = object()
         first_ws_send_logged = False
 
         await flush_logs()
 
         try:
-            while ws.client_state == WebSocketState.CONNECTED:
-                await flush_logs()
-                chunk = await asyncio.to_thread(next, iterator, sentinel)
-                if chunk is sentinel:
+            stream_iter = registry.stream(
+                request,
+                log_callback=enqueue_log,
+                stop_event=stop_signal,
+            )
+            async for chunk in stream_iter:
+                if ws.client_state != WebSocketState.CONNECTED:
+                    stop_signal.set()
                     break
-                chunk = cast(np.ndarray, chunk)
-                payload = service.chunk_to_pcm16(chunk)
-                await ws.send_bytes(payload)
-                if not first_ws_send_logged:
-                    first_ws_send_logged = True
-                    enqueue_log("backend_first_chunk_sent")
+                await flush_logs()
+                payload = float32_to_pcm16(cast(np.ndarray, chunk))
+                if payload:
+                    await ws.send_bytes(payload)
+                    if not first_ws_send_logged:
+                        first_ws_send_logged = True
+                        enqueue_log("backend_first_chunk_sent")
                 await flush_logs()
         except WebSocketDisconnect:
             print("Client disconnected (WebSocketDisconnect)")
             enqueue_log("client_disconnected")
             stop_signal.set()
+        except TTSAdapterError as exc:
+            print(f"TTS adapter error on /stream: {exc.message_en}")
+            enqueue_log("backend_error", data=exc.to_payload())
+            await flush_logs()
+        except Exception as exc:
+            print(f"Unexpected error on /stream: {exc}")
+            enqueue_log(
+                "backend_error",
+                data={
+                    "error": "unexpected_stream_error",
+                    "message": str(exc),
+                    "message_en": str(exc),
+                    "message_ta": "குரல் உருவாக்கத்தில் எதிர்பாராத பிழை ஏற்பட்டது.",
+                },
+            )
+            await flush_logs()
         finally:
             stop_signal.set()
             enqueue_log("backend_stream_complete")
             await flush_logs()
-            try:
-                iterator_close = getattr(iterator, "close", None)
-                if callable(iterator_close):
-                    iterator_close()
-            except Exception:
-                pass
             # clear the log queue
             while not log_queue.empty():
                 try:
@@ -490,6 +628,31 @@ async def websocket_stream(ws: WebSocket) -> None:
             lock.release()
 
 
+@app.post("/dialogue/synthesize")
+async def synthesize_dialogue(payload: DialogueSynthesisRequest) -> Response:
+    sequencer = _get_sequencer()
+    try:
+        result = await sequencer.synthesize_dialogue(payload)
+    except TTSAdapterError as exc:
+        return JSONResponse(status_code=exc.status_code, content=exc.to_payload())
+
+    headers = {
+        "X-Sample-Rate": str(result.sample_rate),
+        "X-Channels": "1",
+        "X-Audio-Format": result.output_format,
+        "X-Turn-Count": str(len(result.turns)),
+        "X-Duration-Seconds": f"{result.duration_sec:.3f}",
+    }
+    if result.output_format == "wav":
+        headers["Content-Disposition"] = 'attachment; filename="scene_dialogue.wav"'
+
+    return Response(
+        content=result.audio_bytes,
+        media_type=result.media_type,
+        headers=headers,
+    )
+
+
 @app.get("/")
 def index():
     return FileResponse(BASE / "index.html")
@@ -497,10 +660,6 @@ def index():
 
 @app.get("/config")
 def get_config():
-    service: StreamingTTSService = app.state.tts_service
-    voices = sorted(service.voice_presets.keys())
-    return {
-        "voices": voices,
-        "default_voice": service.default_voice_key,
-    }
+    registry = _get_registry()
+    return registry.get_config_payload()
 
